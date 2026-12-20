@@ -1,0 +1,11 @@
+{
+  "appId": "com.seifeddine.domino",
+  "appName": "DOMINO",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#120905"
+  }
+}
