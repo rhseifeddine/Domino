@@ -1,0 +1,443 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Read app metadata
+        id: meta
+        run: |
+          python3 - << 'EOF'
+          import json, os, re
+
+          cap = json.load(open("capacitor.config.json", encoding="utf-8"))
+          pkg = json.load(open("package.json", encoding="utf-8"))
+
+          app_name = cap.get("appName", pkg.get("name", "App"))
+          app_id = cap.get("appId", "com.example.app")
+          app_version = str(pkg.get("version", "")).strip()
+          if not app_version:
+              raise SystemExit("Erreur : version introuvable dans package.json")
+          bg_color = cap.get("android", {}).get("backgroundColor", "#000000")
+          slug = re.sub(r"[^A-Za-z0-9_-]+", "-", app_name).strip("-").lower() or "app"
+          version_code = os.environ.get("GITHUB_RUN_NUMBER", "1")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"app_name={app_name}\n")
+              out.write(f"app_id={app_id}\n")
+              out.write(f"app_version={app_version}\n")
+              out.write(f"bg_color={bg_color}\n")
+              out.write(f"slug={slug}\n")
+              out.write(f"version_code={version_code}\n")
+          EOF
+
+      - name: Prepare web directory
+        run: |
+          mkdir -p www
+          if [ -f "index.html" ]; then
+            cp -f index.html www/index.html
+          elif [ ! -f "www/index.html" ]; then
+            FIRST_HTML=$(ls *.html 2>/dev/null | head -n 1 || true)
+            if [ -n "$FIRST_HTML" ]; then
+              cp -f "$FIRST_HTML" www/index.html
+            else
+              echo "Erreur : aucun fichier HTML trouvé !"
+              exit 1
+            fi
+          fi
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Generate Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Prepare Keystore
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            KS_PATH="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+
+            ALIAS="$KEYSTORE_ALIAS"
+            if [ -z "$ALIAS" ]; then
+              ALIAS=$(LC_ALL=C keytool -list -keystore "$KS_PATH" -storepass "$KEYSTORE_PASSWORD" 2>/dev/null | awk -F',' '/PrivateKeyEntry|keyEntry/ {print $1; exit}' | xargs)
+            fi
+
+            if [ -z "$ALIAS" ]; then
+              echo "Erreur : alias du keystore introuvable."
+              exit 1
+            fi
+
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "ks_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "ks_alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure Android
+        env:
+          APP_ID: ${{ steps.meta.outputs.app_id }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          BG_COLOR: ${{ steps.meta.outputs.bg_color }}
+          HAS_KEYSTORE: ${{ steps.sign.outputs.has_keystore }}
+        run: |
+          python3 - << 'EOF'
+          import os, re, textwrap
+
+          app_id = os.environ["APP_ID"]
+          app_version = os.environ["APP_VERSION"]
+          version_code = os.environ["VERSION_CODE"]
+          bg_color = os.environ["BG_COLOR"]
+          has_keystore = os.environ["HAS_KEYSTORE"] == "true"
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  xml = f.read()
+
+              for perm in ("android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.VIBRATE"):
+                  if perm not in xml:
+                      xml = xml.replace(
+                          "<application",
+                          f'    <uses-permission android:name="{perm}" />\n    <application',
+                          1
+                      )
+
+              def patch_activity(m):
+                  tag = m.group(0)
+                  if "android:screenOrientation" in tag:
+                      tag = re.sub(
+                          r'android:screenOrientation="[^"]*"',
+                          'android:screenOrientation="sensorLandscape"',
+                          tag
+                      )
+                  else:
+                      tag = tag.replace(
+                          "<activity",
+                          '<activity android:screenOrientation="sensorLandscape"',
+                          1
+                      )
+                  if "android:configChanges" not in tag:
+                      tag = tag.replace(
+                          "<activity",
+                          '<activity android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"',
+                          1
+                      )
+                  return tag
+
+              xml = re.sub(r"<activity\b[^>]*MainActivity[^>]*>", patch_activity, xml, count=1, flags=re.S)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(xml)
+
+          styles_path = "android/app/src/main/res/values/styles.xml"
+          styles_content = textwrap.dedent(f"""\
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="colorPrimary">{bg_color}</item>
+                  <item name="colorPrimaryDark">{bg_color}</item>
+                  <item name="colorAccent">#D4AF37</item>
+                  <item name="android:windowBackground">{bg_color}</item>
+              </style>
+
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowFullscreen">true</item>
+                  <item name="android:windowContentOverlay">@null</item>
+                  <item name="android:windowBackground">{bg_color}</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">{bg_color}</item>
+                  <item name="android:windowFullscreen">true</item>
+              </style>
+          </resources>
+          """)
+          os.makedirs(os.path.dirname(styles_path), exist_ok=True)
+          with open(styles_path, "w", encoding="utf-8") as f:
+              f.write(styles_content)
+
+          java_rel = os.path.join("android/app/src/main/java", *app_id.split("."), "MainActivity.java")
+          os.makedirs(os.path.dirname(java_rel), exist_ok=True)
+          java_code = textwrap.dedent("""\
+          package __APP_ID__;
+
+          import android.content.Context;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.os.VibratorManager;
+          import android.view.View;
+          import android.view.WindowInsets;
+          import android.view.WindowInsetsController;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import androidx.activity.OnBackPressedCallback;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  hideSystemUI();
+                  setupJsBridge();
+                  setupBackHandler();
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  hideSystemUI();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      hideSystemUI();
+                  }
+              }
+
+              private void hideSystemUI() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      WindowManager.LayoutParams lp = getWindow().getAttributes();
+                      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                      getWindow().setAttributes(lp);
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      getWindow().setDecorFitsSystemWindows(false);
+                      WindowInsetsController controller = getWindow().getInsetsController();
+                      if (controller != null) {
+                          controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                          controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                      }
+                  } else {
+                      View decorView = getWindow().getDecorView();
+                      decorView.setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                      );
+                  }
+              }
+
+              private void triggerVibrate(long ms) {
+                  try {
+                      Vibrator vibrator = null;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                          if (vm != null) {
+                              vibrator = vm.getDefaultVibrator();
+                          }
+                      } else {
+                          vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                      }
+                      if (vibrator != null && vibrator.hasVibrator()) {
+                          long dur = Math.max(8L, Math.min(ms, 300L));
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              vibrator.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
+                          } else {
+                              vibrator.vibrate(dur);
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private void setupJsBridge() {
+                  if (getBridge() == null) return;
+                  WebView webView = getBridge().getWebView();
+                  if (webView == null) return;
+                  webView.addJavascriptInterface(new Object() {
+                      @JavascriptInterface
+                      public void exitApp() {
+                          runOnUiThread(() -> finishAffinity());
+                      }
+
+                      @JavascriptInterface
+                      public void vibrate(long ms) {
+                          runOnUiThread(() -> triggerVibrate(ms));
+                      }
+                  }, "AndroidBridge");
+              }
+
+              private void setupBackHandler() {
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override
+                      public void handleOnBackPressed() {
+                          WebView webView = (getBridge() != null) ? getBridge().getWebView() : null;
+                          if (webView != null) {
+                              webView.evaluateJavascript(
+                                  "if (typeof window.__handleBackButton === 'function') { window.__handleBackButton(); true; } else { false; }",
+                                  value -> {
+                                      if (!"true".equals(value)) {
+                                          finishAffinity();
+                                      }
+                                  }
+                              );
+                          } else {
+                              finishAffinity();
+                          }
+                      }
+                  });
+              }
+          }
+          """).replace("__APP_ID__", app_id)
+          with open(java_rel, "w", encoding="utf-8") as f:
+              f.write(java_code)
+
+          gradle_path = "android/app/build.gradle"
+          if os.path.exists(gradle_path):
+              with open(gradle_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+
+              g = re.sub(r"versionCode\s+\d+", f"versionCode {version_code}", g)
+              g = re.sub(r'versionName\s+"[^"]*"', f'versionName "{app_version}"', g)
+
+              if has_keystore:
+                  if "signingConfig signingConfigs.release" not in g:
+                      g = re.sub(
+                          r"(buildTypes\s*\{\s*release\s*\{)",
+                          r"\1\n            signingConfig signingConfigs.release",
+                          g,
+                          count=1
+                      )
+                  if "signingConfigs {" not in g:
+                      signing_block = textwrap.dedent("""\
+                          signingConfigs {
+                              release {
+                                  storeFile file(System.getenv("SIGN_KEYSTORE_PATH"))
+                                  storePassword System.getenv("SIGN_KEYSTORE_PASSWORD")
+                                  keyAlias System.getenv("SIGN_KEYSTORE_ALIAS")
+                                  keyPassword System.getenv("SIGN_KEY_PASSWORD")
+                              }
+                          }
+                          buildTypes {""")
+                      g = re.sub(r"buildTypes\s*\{", signing_block, g, count=1)
+
+              with open(gradle_path, "w", encoding="utf-8") as f:
+                  f.write(g)
+          EOF
+
+      - name: Generate Android Launcher Icons
+        env:
+          BG_COLOR: ${{ steps.meta.outputs.bg_color }}
+        run: |
+          RES="android/app/src/main/res"
+          if [ -f "icon.svg" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin
+            for entry in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
+              IFS=":" read -r d sz fg <<< "$entry"
+              mkdir -p "$RES/mipmap-$d"
+              rsvg-convert -w "$sz" -h "$sz" icon.svg -o "$RES/mipmap-$d/ic_launcher.png"
+              rsvg-convert -w "$sz" -h "$sz" icon.svg -o "$RES/mipmap-$d/ic_launcher_round.png"
+              rsvg-convert -w "$fg" -h "$fg" icon.svg -o "$RES/mipmap-$d/ic_launcher_foreground.png"
+            done
+          elif [ -f "icon.png" ] || [ -f "icon.jpg" ] || [ -f "icon.jpeg" ]; then
+            pip3 install --quiet Pillow
+            python3 - << 'EOF'
+          import os
+          from PIL import Image
+
+          src = next(p for p in ("icon.png", "icon.jpg", "icon.jpeg") if os.path.exists(p))
+          img = Image.open(src).convert("RGBA")
+          res = "android/app/src/main/res"
+          sizes = [("mdpi", 48, 108), ("hdpi", 72, 162), ("xhdpi", 96, 216), ("xxhdpi", 144, 324), ("xxxhdpi", 192, 432)]
+          for d, sz, fg in sizes:
+              out = os.path.join(res, f"mipmap-{d}")
+              os.makedirs(out, exist_ok=True)
+              img.resize((sz, sz), Image.LANCZOS).save(os.path.join(out, "ic_launcher.png"))
+              img.resize((sz, sz), Image.LANCZOS).save(os.path.join(out, "ic_launcher_round.png"))
+              canvas = Image.new("RGBA", (fg, fg), (0, 0, 0, 0))
+              inner = int(fg * 0.72)
+              resized = img.resize((inner, inner), Image.LANCZOS)
+              pos = (fg - inner) // 2
+              canvas.paste(resized, (pos, pos), resized)
+              canvas.save(os.path.join(out, "ic_launcher_foreground.png"))
+          EOF
+          fi
+
+          if [ -f "$RES/values/ic_launcher_background.xml" ]; then
+            sed -i "s/#[0-9A-Fa-f]\{6,8\}/${BG_COLOR}/g" "$RES/values/ic_launcher_background.xml"
+          fi
+
+      - name: Build APK
+        working-directory: android
+        env:
+          HAS_KEYSTORE: ${{ steps.sign.outputs.has_keystore }}
+          SIGN_KEYSTORE_PATH: ${{ steps.sign.outputs.ks_path }}
+          SIGN_KEYSTORE_ALIAS: ${{ steps.sign.outputs.ks_alias }}
+          SIGN_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGN_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            ./gradlew assembleRelease
+          else
+            ./gradlew assembleDebug
+          fi
+
+      - name: Prepare APK
+        if: always()
+        env:
+          HAS_KEYSTORE: ${{ steps.sign.outputs.has_keystore }}
+          KS_PATH: ${{ steps.sign.outputs.ks_path }}
+          SLUG: ${{ steps.meta.outputs.slug }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          [ -n "$KS_PATH" ] && rm -f "$KS_PATH"
+          mkdir -p dist
+          if [ "$HAS_KEYSTORE" = "true" ] && [ -f "android/app/build/outputs/apk/release/app-release.apk" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "dist/${SLUG}-v${APP_VERSION}.apk"
+          elif [ -f "android/app/build/outputs/apk/debug/app-debug.apk" ]; then
+            cp android/app/build/outputs/apk/debug/app-debug.apk "dist/${SLUG}-v${APP_VERSION}-debug.apk"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.meta.outputs.slug }}-v${{ steps.meta.outputs.app_version }}
+          path: dist/*.apk
+          if-no-files-found: error
